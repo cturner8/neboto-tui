@@ -581,9 +581,12 @@ and the approaches you rejected are the part nobody can recover from your code.
 
 Point every client at a local emulator via `endpoint_url` in config or the
 `AWS_ENDPOINT_URL` env var (env wins; resolved by `AwsClients::resolve_endpoint`).
-When active, `AwsClients::build` injects dummy `test`/`test` creds, `s3_client()`
-forces path-style, and the tab bar shows a `⚙ host:port` badge. Seed bulk data
-with `COUNT=200 ./scripts/seed-floci.sh`, then
+When active, `s3_client()` forces path-style and the tab bar shows a
+`⚙ host:port` badge. Explicit profiles / credential environment configuration
+(notably `AWS_SHARED_CREDENTIALS_FILE`) are honored; only endpoints with no
+explicit credential source receive dummy `test`/`test` creds. The Rust SDK uses
+`SSL_CERT_FILE` for an emulator's HTTPS CA. Seed bulk data with
+`COUNT=200 ./scripts/seed-floci.sh`, then
 `AWS_ENDPOINT_URL=http://localhost:4566 cargo run`.
 
 ### Demo mode (`--demo`, `src/demo/`)

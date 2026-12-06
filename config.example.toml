@@ -131,9 +131,12 @@
 
 # Custom AWS endpoint URL — point neboto at a local AWS emulator (floci or
 # LocalStack at http://localhost:4566) for development/testing without a real
-# account. When set, S3 uses path-style addressing and dummy credentials are
-# injected automatically, and the tab bar shows a `⚙ host:port` badge.
+# account. When set, S3 uses path-style addressing and the tab bar shows a
+# `⚙ host:port` badge. Explicit AWS credential configuration is honored;
+# otherwise neboto supplies `test`/`test` dummy credentials.
 # The AWS_ENDPOINT_URL environment variable overrides this value.
+# The official AWS Emulator generates per-run credentials and a certificate.
+# Point the SDK at them with AWS_SHARED_CREDENTIALS_FILE and SSL_CERT_FILE.
 # See scripts/seed-floci.sh to load bulk test data.
 # endpoint_url = "http://localhost:4566"
 

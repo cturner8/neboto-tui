@@ -54,9 +54,10 @@ pub struct AwsClients {
     /// region switch keeps the same profile.
     profile: Option<String>,
     /// Custom endpoint URL (e.g. a local floci/LocalStack emulator at
-    /// `http://localhost:4566`). When set, every client targets it, S3 uses
-    /// path-style addressing, and dummy credentials are injected. Persisted so
-    /// region/profile switches keep pointing at the mock. See `resolve_endpoint`.
+    /// `http://localhost:4566`). When set, every client targets it and S3 uses
+    /// path-style addressing. Explicitly configured credentials are honored;
+    /// otherwise dummy credentials are injected. Persisted so region/profile
+    /// switches keep pointing at the emulator. See `resolve_endpoint`.
     endpoint_url: Option<String>,
     /// Cross-account role assumed on top of the base profile credentials
     /// (None = browsing the base account). Persisted so a region switch stays
@@ -76,13 +77,24 @@ pub struct AwsClients {
 
 impl AwsClients {
     /// Core constructor: build an `SdkConfig` for the given profile/region and
-    /// optional custom endpoint. A `Some(endpoint)` (a local emulator) also
-    /// injects dummy `test`/`test` credentials so it works with no real creds.
+    /// optional custom endpoint. A `Some(endpoint)` keeps explicitly configured
+    /// credentials and otherwise injects dummy `test`/`test` credentials so
+    /// permissive local emulators work with no real creds.
     async fn build(
         profile: Option<String>,
         region: Option<Region>,
         endpoint: Option<String>,
         assumed_role: Option<AssumedOrgRole>,
+    ) -> Result<Self> {
+        Self::build_inner(profile, region, endpoint, assumed_role, false).await
+    }
+
+    async fn build_inner(
+        profile: Option<String>,
+        region: Option<Region>,
+        endpoint: Option<String>,
+        assumed_role: Option<AssumedOrgRole>,
+        force_mock_endpoint_credentials: bool,
     ) -> Result<Self> {
         let mut loader = sdk_defaults();
         if let Some(r) = region {
@@ -95,14 +107,18 @@ impl AwsClients {
         // fixtures by the replay HTTP client — no network, no credentials.
         // A profile or role switch rebuilds through here and stays in demo.
         let demo = crate::demo::enabled();
+        let mock_endpoint_credentials = endpoint.is_some()
+            && (force_mock_endpoint_credentials
+                || !endpoint_has_explicit_credentials(profile.as_deref()));
         if demo {
             loader = loader
                 .http_client(crate::demo::http_client())
                 .credentials_provider(mock_credentials());
         } else if let Some(ref ep) = endpoint {
-            loader = loader
-                .endpoint_url(ep.clone())
-                .credentials_provider(mock_credentials());
+            loader = loader.endpoint_url(ep.clone());
+            if mock_endpoint_credentials {
+                loader = loader.credentials_provider(mock_credentials());
+            }
         }
         let mut config = loader.load().await;
         config = with_throttle_retries(config);
@@ -115,16 +131,21 @@ impl AwsClients {
         // with the old account's keys — the top bar showed the new name over
         // the old account id. Pin the profile-file provider directly instead,
         // which is what `aws --profile` does: the explicit choice wins over
-        // the environment. (The emulator branch keeps its mock creds.)
-        if let (Some(name), None, false) = (profile.as_deref(), endpoint.as_deref(), demo) {
+        // the environment. This also applies to an explicitly selected
+        // emulator profile.
+        if let (Some(name), false, false) = (
+            profile.as_deref(),
+            demo,
+            mock_endpoint_credentials,
+        ) {
             config = with_profile_credentials(config, name);
         }
 
         // A `credential_process` can prompt on the tty (granted + pass → gpg
         // pinentry). Route it through the terminal handoff so the prompt gets
         // a clean screen instead of fighting the TUI for it (#151).
-        let prompting_credentials = endpoint.is_none()
-            && !demo
+        let prompting_credentials = !demo
+            && !mock_endpoint_credentials
             && credential_process_profile(profile.as_deref()).is_some();
         if prompting_credentials {
             let name = credential_process_profile(profile.as_deref()).unwrap_or_default();
@@ -164,9 +185,10 @@ impl AwsClients {
                 .build();
         }
 
-        let env_profile = match (&profile, &endpoint, demo) {
-            (None, None, false) => env_chain_profile(),
-            _ => None,
+        let env_profile = if profile.is_none() && !demo && !mock_endpoint_credentials {
+            env_chain_profile()
+        } else {
+            None
         };
 
         let region = region
@@ -197,11 +219,12 @@ impl AwsClients {
     /// connection-refused instead of dialing AWS.
     #[cfg(test)]
     pub(crate) async fn new_for_test() -> Self {
-        Self::build(
+        Self::build_inner(
             None,
             Some(Region::UsEast1),
             Some("http://127.0.0.1:1".to_string()),
             None,
+            true,
         )
         .await
         .expect("offline client build")
@@ -1346,9 +1369,40 @@ fn resolve_endpoint(explicit: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Whether a custom endpoint should use the SDK credential chain. Endpoints
+/// with no explicit credential source keep neboto's permissive `test`/`test`
+/// fallback, but an explicit source is never overridden or silently replaced.
+const CREDENTIAL_ENV_VARS: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+];
+
+fn endpoint_has_explicit_credentials(profile: Option<&str>) -> bool {
+    endpoint_has_explicit_credentials_from(profile, |name| std::env::var(name).ok())
+}
+
+fn endpoint_has_explicit_credentials_from(
+    profile: Option<&str>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    profile.is_some_and(|name| !name.trim().is_empty())
+        || CREDENTIAL_ENV_VARS
+            .iter()
+            .any(|name| get_env(name).is_some_and(|value| !value.trim().is_empty()))
+}
+
 /// Throwaway credentials for a local emulator (floci/LocalStack accept any
-/// non-empty values). Never used against real AWS — only injected when a custom
-/// endpoint is configured.
+/// non-empty values). Never used against real AWS — injected only for a custom
+/// endpoint with no explicitly configured credential source, and for demo/tests.
 fn mock_credentials() -> aws_sdk_ec2::config::Credentials {
     aws_sdk_ec2::config::Credentials::new("test", "test", None, None, "floci")
 }
@@ -1357,7 +1411,38 @@ fn mock_credentials() -> aws_sdk_ec2::config::Credentials {
 mod tests {
     use super::*;
     use aws_credential_types::provider::ProvideCredentials;
+    use std::ffi::{OsStr, OsString};
     use std::io::Write;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: impl AsRef<OsStr>) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
 
     /// The SDK's default retry posture becomes adaptive with more attempts;
     /// one the user configured is left alone.
@@ -1402,55 +1487,90 @@ mod tests {
         assert_eq!(demo.sdk_config().app_name().map(|a| a.as_ref()), Some("neboto"));
     }
 
-    /// An explicit profile must beat `AWS_ACCESS_KEY_ID` in the environment.
+    #[test]
+    fn endpoint_credentials_require_an_explicit_signing_source() {
+        assert!(!endpoint_has_explicit_credentials_from(None, |_| None));
+        assert!(endpoint_has_explicit_credentials_from(
+            Some("emulator"),
+            |_| None
+        ));
+        assert!(endpoint_has_explicit_credentials_from(None, |name| {
+            (name == "AWS_SHARED_CREDENTIALS_FILE")
+                .then(|| "/tmp/.aws/emulator/9297/emulator_credentials".to_string())
+        }));
+        assert!(!endpoint_has_explicit_credentials_from(None, |name| {
+            (name == "AWS_SHARED_CREDENTIALS_FILE").then(String::new)
+        }));
+        assert!(!endpoint_has_explicit_credentials_from(None, |name| {
+            (name == "SSL_CERT_FILE").then(|| "/tmp/ca.pem".to_string())
+        }));
+    }
+
+    /// An endpoint still honors file-based emulator credentials, and an
+    /// explicit profile still beats `AWS_ACCESS_KEY_ID` in the environment.
     /// The SDK's default chain tries the environment first, which made a `P`
     /// profile switch a no-op whenever keys were exported in the shell: the
     /// bar showed the new profile name over the old account id. Mutates the
     /// process environment — the other tests build via `new_for_test`, which
     /// pins region + mock credentials and so never reads these variables.
     #[tokio::test]
-    async fn explicit_profile_wins_over_environment_keys() {
+    async fn endpoint_honors_file_credentials_and_profile_precedence() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let _cleared: Vec<_> = CREDENTIAL_ENV_VARS
+            .iter()
+            .map(|name| EnvGuard::remove(name))
+            .collect();
         let dir = tempfile::tempdir().expect("tempdir");
         let creds_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
         let mut creds = std::fs::File::create(&creds_path).expect("credentials file");
         writeln!(
             creds,
-            "[keyprofile]\naws_access_key_id = AKIAFROMPROFILE\naws_secret_access_key = profilesecret"
+            "[default]\naws_access_key_id = EMULATORDEFAULT\naws_secret_access_key = emulatorsecret\n\n[keyprofile]\naws_access_key_id = AKIAFROMPROFILE\naws_secret_access_key = profilesecret"
         )
         .expect("write credentials");
         std::fs::File::create(&config_path).expect("config file");
 
-        std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &creds_path);
-        std::env::set_var("AWS_CONFIG_FILE", &config_path);
-        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAFROMENV");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "envsecret");
+        let _shared_creds = EnvGuard::set("AWS_SHARED_CREDENTIALS_FILE", &creds_path);
+        let _config = EnvGuard::set("AWS_CONFIG_FILE", &config_path);
+        {
+            let _access_key = EnvGuard::set("AWS_ACCESS_KEY_ID", "AKIAFROMENV");
+            let _secret_key = EnvGuard::set("AWS_SECRET_ACCESS_KEY", "envsecret");
 
-        let built = AwsClients::build(
-            Some("keyprofile".to_string()),
-            Some(Region::UsEast1),
+            let clients = AwsClients::build(
+                Some("keyprofile".to_string()),
+                Some(Region::UsEast1),
+                Some("https://127.0.0.1:9297".to_string()),
+                None,
+            )
+            .await
+            .expect("build");
+            let creds = clients
+                .config
+                .credentials_provider()
+                .expect("credentials provider")
+                .provide_credentials()
+                .await
+                .expect("profile credentials resolve");
+            assert_eq!(creds.access_key_id(), "AKIAFROMPROFILE");
+        }
+
+        let clients = AwsClients::build(
             None,
+            Some(Region::UsEast1),
+            Some("https://127.0.0.1:9297".to_string()),
             None,
         )
-        .await;
-        let creds = match &built {
-            Ok(clients) => {
-                clients
-                    .config
-                    .credentials_provider()
-                    .expect("credentials provider")
-                    .provide_credentials()
-                    .await
-            }
-            Err(_) => unreachable!("offline build never fails"),
-        };
+        .await
+        .expect("build");
+        let creds = clients
+            .config
+            .credentials_provider()
+            .expect("credentials provider")
+            .provide_credentials()
+            .await
+            .expect("default emulator credentials resolve");
 
-        std::env::remove_var("AWS_SHARED_CREDENTIALS_FILE");
-        std::env::remove_var("AWS_CONFIG_FILE");
-        std::env::remove_var("AWS_ACCESS_KEY_ID");
-        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
-
-        let creds = creds.expect("profile credentials resolve");
-        assert_eq!(creds.access_key_id(), "AKIAFROMPROFILE");
+        assert_eq!(creds.access_key_id(), "EMULATORDEFAULT");
     }
 }

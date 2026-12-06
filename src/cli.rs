@@ -36,7 +36,7 @@ pub struct Cli {
     #[arg(short = 'p', long, global = true, value_name = "PROFILE")]
     pub profile: Option<String>,
 
-    /// Custom AWS endpoint URL (local emulator, e.g. http://localhost:4566).
+    /// Custom AWS endpoint URL (honors configured AWS credentials).
     #[arg(long, global = true, value_name = "URL")]
     pub endpoint_url: Option<String>,
 
