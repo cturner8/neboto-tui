@@ -151,9 +151,16 @@ Every flag overrides the config file for that run only.
 | `--theme <THEME>` | Color preset |
 | `--show-keys` | Show each key and what it did, for recordings and screen shares |
 | `--session-launch <MODE>` | Where SSM / ECS Exec sessions open: `auto`, `window` or `inline` |
-| `--endpoint-url <URL>` | Point at a local emulator (floci, LocalStack) |
+| `--endpoint-url <URL>` | Point at a local emulator (honors configured AWS credentials) |
 | `--demo` | Browse a made-up account offline |
 | `--no-update-check` / `--banner` / `--no-banner` | Skip the daily release check / show or hide the banner |
+
+Custom endpoints retain the standard AWS credential selection when credentials
+are explicitly configured, including `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_PROFILE`, or `-p`. With no explicit credential source, neboto supplies
+`test`/`test` for permissive emulators. For an HTTPS emulator, set
+`SSL_CERT_FILE` to its CA certificate; the official AWS Emulator writes
+per-run credentials and CA files under `~/.aws/emulator/<port>/`.
 
 `neboto open` starts the TUI on one resource, focused in its detail pane:
 
